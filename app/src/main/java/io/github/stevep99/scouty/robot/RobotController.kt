@@ -78,8 +78,15 @@ class RobotController private constructor() {
     /**
      * The single entry point for robot movement, from any thread.
      *
-     * Honours [movementMode]: QUEUE appends to the pending queue, IMMEDIATE dispatches to
-     * the serial executor. `Stop` is honoured in both modes and cancels in-flight work.
+     * [movementMode] decides how a submitted action is treated:
+     *
+     * - **QUEUE** appends to the pending queue for later, nothing runs until `Execute`.
+     *   This is the one mode for building a multi-step program.
+     * - **IMMEDIATE** acts at once: any movement already running is hard-stopped and this
+     *   action starts immediately. Sequential behaviour is what QUEUE is for, so making a
+     *   press wait behind the previous move would only ever surprise.
+     *
+     * `Stop` is honoured in both modes and cancels in-flight work.
      */
     fun submit(action: Action) {
         scope.launch {
@@ -149,7 +156,14 @@ class RobotController private constructor() {
                     executeStop()
                 }
                 else -> {
-                    currentJob?.join()
+                    // IMMEDIATE means "act now", so stop whatever is still running.
+                    // Cancelling mid-`delay()` skips the SDK's trailing dcmotorStop(),
+                    // so the motors have to be stopped explicitly or they keep running.
+                    if (currentJob?.isActive == true) {
+                        currentJob?.cancel()
+                        currentJob = null
+                        executeRobotAction(Action.Stop)
+                    }
                     movementExecuting = true
                     currentJob = scope.launch {
                         executeSingleAction(action)

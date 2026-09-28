@@ -14,6 +14,7 @@ Scouty is an AI robot companion Android app for children. It understands spoken 
 - **Movement screen** with an on-screen D-pad and voice queue:
   - **QUEUE mode** — commands are queued and executed in sequence
   - **IMMEDIATE mode** — each command runs immediately, and "stop" halts the robot
+- **Gamepad support** — plug in a USB controller and drive the robot directly, no touching the screen required. See [Gamepad](#gamepad)
 - **Time & date** support: ask "what time is it?" or "what's today's date?"
 - **Voice navigation**: say "go to the movement screen" or "show your face" to switch screens by voice
 - **Face screen** — a face bled out to the screen edges, with eyes and mouth that react to listening, thinking, speaking, and moving
@@ -21,12 +22,37 @@ Scouty is an AI robot companion Android app for children. It understands spoken 
 
 ## Architecture
 
-- - `MainViewModel` orchestrates the voice pipeline: speech → command parsing → robot actions + spoken confirmation → listen again
+- `MainViewModel` orchestrates the voice pipeline: speech → command parsing → robot actions + spoken confirmation → listen again
 - `RobotController` is a process-scoped movement engine that owns the global movement queue and mode. It is deliberately not owned by the ViewModel, so robot movement can be driven from sources other than the UI (gamepad, broadcast, network) and survives the Activity being destroyed
 - `RobotCommandParser` turns recognized text into `Action`s (`MovementAction` holding an ordered `List<Motion>`, `NavigateTo`, `Stop`, `GetTime`, `GetDate`, `Undo`, `Execute`, `Clear`) via regex, merging consecutive movements into one sequence and parsing LLM-returned `{"motions": [...]}` JSON. Full keyword matching applies to voice input (`parse`); LLM replies use `parseLlmOutput`, which only honors the movement JSON and speaks free-text chat verbatim — so casual replies like "how are you today?" never trigger a spurious action.
 - A global movement queue (`RobotController`) collects actions in QUEUE mode or runs them immediately in IMMEDIATE mode, from both voice and the Movement-screen D-pad
 - Remote LLM behind any OpenAI-compatible Chat Completions endpoint; configured in the Settings screen
 - Robot control goes through a proprietary SDK (`sdk/`) with suspend methods per movement, wired in per flavor via `RobotSdkConfig`. Each flavor sets a `ROBOT_SDK` build parameter; `RobotSdkConfigProvider` reflectively instantiates it at runtime. `supportsMovement` gates movement UI and SDK binding, so the `generic` build has no robot at all.
+- The A133 SDK binds on the **Application** context via `ScoutyApplication` + `RobotSdkBinding`, so the robot stays connected across Activity destruction rather than rebinding on every rotation.
+- Gamepad input arrives via `MainActivity.dispatchKeyEvent` and submits to the same `RobotController` entry point as voice, so a controller press and a spoken command are indistinguishable downstream.
+
+## Gamepad
+
+Plug a USB controller into the robot and Scouty will drive it directly. No pairing or setup — the app reads the pad as a standard Android gamepad while it has focus.
+
+| Control | Action |
+|---|---|
+| D-pad | forward / backward / turn left / turn right |
+| ✕ cross | wiggle |
+| ○ circle | dance |
+| △ triangle | cancel all movement — queue cleared, robot halted |
+| □ square | execute the queue (QUEUE mode only; no-op in IMMEDIATE) |
+| R1 | clear the queue |
+| L1 | undo the last queued action |
+| select | toggle QUEUE / IMMEDIATE |
+
+A full routine is drivable without touching the screen: d-pad to add moves, L1 to correct a mistake, R1 to wipe it, then square to run it.
+
+Notes:
+
+- **Movement only works on the `a133` build.** The `generic` tablet build has no robot, so pad presses parse fine but move nothing.
+- **Analog sticks are ignored.** They drift 1-3 counts at rest on a 0-255 range, which is enough to cause phantom movement.
+- **Input is not active when Scouty isn't in the foreground.** Movement *execution* survives the Activity being destroyed, but the OS only delivers key events to the focused window. Fully background remote control would need a foreground service.
 
 ## Build
 

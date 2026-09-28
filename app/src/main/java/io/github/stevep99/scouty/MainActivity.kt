@@ -3,6 +3,8 @@ package io.github.stevep99.scouty
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,14 +16,18 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
+import co.touchlab.kermit.Logger
 import io.github.stevep99.scouty.core.Action
 import io.github.stevep99.scouty.core.Screen
 import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
+import io.github.stevep99.scouty.robot.GamepadInput
 import io.github.stevep99.scouty.ui.face.RobotFaceScreen
 import io.github.stevep99.scouty.ui.menu.MenuScreen
 import io.github.stevep99.scouty.ui.movement.MovementScreen
 import io.github.stevep99.scouty.ui.settings.SettingsScreen
 import io.github.stevep99.scouty.ui.theme.ScoutyTheme
+
+private val log = Logger.withTag("MainActivity")
 
 class MainActivity : ComponentActivity() {
 
@@ -32,6 +38,24 @@ class MainActivity : ComponentActivity() {
     // ScoutyApplication so it outlives this Activity.
     private val robotSdkConfig = RobotSdkConfigProvider.instance
     private val supportsMovement = robotSdkConfig.supportsMovement
+
+    private val gamepadInput = GamepadInput()
+
+    /**
+     * Gamepad input is handled here rather than per-screen so the controller works from
+     * any screen, including while the voice pipeline owns the UI. Keys we don't map fall
+     * through so text fields still behave normally.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val source = event.source
+        log.d {
+            "key=${event.keyCode} act=${event.action} src=0x${Integer.toHexString(source)} dev=${event.deviceId}"
+        }
+        val isGamepad = source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
+            source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
+        if (isGamepad && supportsMovement && gamepadInput.onKeyEvent(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
