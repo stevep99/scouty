@@ -1,13 +1,8 @@
 package io.github.stevep99.scouty
 
 import android.Manifest
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.os.IBinder
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,8 +17,6 @@ import androidx.lifecycle.ViewModelProvider
 import io.github.stevep99.scouty.core.Action
 import io.github.stevep99.scouty.core.Screen
 import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
-import io.github.stevep99.scouty.motors.sdk.SdkCommon
-import io.github.stevep99.scouty.motors.sdk.SdkService
 import io.github.stevep99.scouty.ui.face.RobotFaceScreen
 import io.github.stevep99.scouty.ui.menu.MenuScreen
 import io.github.stevep99.scouty.ui.movement.MovementScreen
@@ -33,26 +26,12 @@ import io.github.stevep99.scouty.ui.theme.ScoutyTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var vm: MainViewModel
-    private var sdkService: SdkCommon? = null
-    private var sdkBound = false
 
     // Flavor-specific: which robot SDK service (if any) is available in this build,
-    // resolved from the build parameter ROBOT_SDK.
+    // resolved from the build parameter ROBOT_SDK. The binding itself is owned by
+    // ScoutyApplication so it outlives this Activity.
     private val robotSdkConfig = RobotSdkConfigProvider.instance
     private val supportsMovement = robotSdkConfig.supportsMovement
-
-    private val sdkConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            val svc = (service as SdkService.LocalBinder).getService()
-            sdkService = svc
-            vm.setSdkService(svc)
-        }
-
-        override fun onServiceDisconnected(name: ComponentName) {
-            sdkService = null
-            vm.clearSdkService()
-        }
-    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -72,8 +51,6 @@ class MainActivity : ComponentActivity() {
         vm = ViewModelProvider(this)[MainViewModel::class.java]
 
         requestMicPermission()
-
-        bindRobotSdk()
 
         setContent {
             ScoutyTheme {
@@ -148,21 +125,5 @@ class MainActivity : ComponentActivity() {
                 permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
-    }
-
-    private fun bindRobotSdk() {
-        if (!supportsMovement) return
-        val serviceClass = robotSdkConfig.sdkServiceClass() ?: return
-        Intent(this, serviceClass).also { intent ->
-            sdkBound = bindService(intent, sdkConnection, Context.BIND_AUTO_CREATE)
-        }
-    }
-
-    override fun onDestroy() {
-        if (sdkBound) {
-            unbindService(sdkConnection)
-            sdkBound = false
-        }
-        super.onDestroy()
     }
 }

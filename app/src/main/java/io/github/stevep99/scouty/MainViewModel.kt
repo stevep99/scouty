@@ -9,7 +9,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.stevep99.scouty.command.RobotCommandParser
 import io.github.stevep99.scouty.core.Action
-import io.github.stevep99.scouty.core.Motion
 import io.github.stevep99.scouty.core.MovementMode
 import io.github.stevep99.scouty.core.Screen
 import io.github.stevep99.scouty.core.ScoutyState
@@ -17,14 +16,13 @@ import io.github.stevep99.scouty.llm.LlmSettings
 import io.github.stevep99.scouty.llm.LlmService
 import io.github.stevep99.scouty.llm.RemoteLlmService
 import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
-import io.github.stevep99.scouty.motors.sdk.SdkCommon
+import io.github.stevep99.scouty.robot.RobotController
 import io.github.stevep99.scouty.speech.AndroidSpeechRecognizer
 import io.github.stevep99.scouty.speech.SpeechResultListener
 import io.github.stevep99.scouty.speech.SpeechRecognizer
 import io.github.stevep99.scouty.tts.AndroidTtsService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -42,7 +40,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val commandParser = RobotCommandParser()
     private var speechRecognizer: SpeechRecognizer? = null
     private var llmService: LlmService? = null
-    private var sdkService: SdkCommon? = null
+
+    private val robot = RobotController.instance
 
     // Whether this build has a physical robot (movement SDK). Resolved from the build parameter ROBOT_SDK.
     val supportsMovement: Boolean = RobotSdkConfigProvider.instance.supportsMovement
@@ -68,43 +67,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var movementVoiceText by mutableStateOf<String?>(null)
         private set
-    var movementMode by mutableStateOf(MovementMode.IMMEDIATE)
-        private set
-    val movementQueue = mutableStateListOf<Action>()
-    var movementExecuting by mutableStateOf(false)
-        private set
+
+    val movementMode: MovementMode get() = robot.movementMode
+    val movementQueue: List<Action> get() = robot.movementQueue
+    val movementExecuting: Boolean get() = robot.movementExecuting
 
     private var silenceTimeoutJob: Job? = null
     private var voiceSession = 0
-    private var stopRequested = false
-    private val immediateActions = Channel<Action>(Channel.UNLIMITED)
 
     init {
         ttsService.setOnReadyListener { ttsReady = true }
+        robot.onSpeak = { ttsService.speak(it) }
+        robot.onLog = { appendLog(it) }
 
         if (llmSettings.isConfigured()) {
             connectLlm()
         } else {
             addLog("[LLM] No endpoint configured. Enter a Base URL below.")
         }
-
-        viewModelScope.launch { runImmediateExecutor() }
     }
 
     fun initSpeechRecognizer() {
         speechRecognizer = AndroidSpeechRecognizer(getApplication())
         sttReady = true
         addLog("[STT] Android speech recognizer ready")
-    }
-
-    fun setSdkService(service: SdkCommon) {
-        sdkService = service
-        addLog("[SDK] Robot service connected")
-    }
-
-    fun clearSdkService() {
-        sdkService = null
-        addLog("[SDK] Robot service disconnected")
     }
 
     fun navigateTo(screen: Screen) {
@@ -195,10 +181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         addLog("[ERROR] Microphone permission denied")
     }
 
-    fun changeMovementMode(mode: MovementMode) {
-        movementMode = mode
-        addLog("[MOVEMENT] Mode: ${mode.name.lowercase()}")
-    }
+    fun changeMovementMode(mode: MovementMode) = robot.setMode(mode)
 
     fun startMovementListening() {
         if (movementListening) return
@@ -270,132 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         movementVoiceText = null
     }
 
-    fun submitMovementAction(action: Action) {
-        when (action) {
-            is Action.MovementAction, is Action.Stop -> when (movementMode) {
-                MovementMode.QUEUE -> queueCommand(action)
-                MovementMode.IMMEDIATE -> viewModelScope.launch { immediateActions.send(action) }
-            }
-            Action.Undo, Action.Execute, Action.Clear -> queueCommand(action)
-            else -> {}
-        }
-    }
-
-    private fun queueCommand(action: Action) {
-        when (action) {
-            is Action.MovementAction -> movementQueue.add(action)
-            Action.Undo -> if (movementQueue.isNotEmpty()) {
-                movementQueue.removeAt(movementQueue.lastIndex)
-                addLog("[MOVEMENT] Undo — removed last action")
-            }
-            Action.Clear -> movementQueue.clear()
-            Action.Execute -> runQueue()
-            Action.Stop -> {
-                movementQueue.clear()
-                stopRequested = true
-                viewModelScope.launch { executeStop() }
-            }
-            else -> {}
-        }
-    }
-
-    private fun runQueue() {
-        if (movementExecuting || movementQueue.isEmpty()) return
-        viewModelScope.launch {
-            movementExecuting = true
-            try {
-                while (movementQueue.isNotEmpty()) {
-                    if (stopRequested) {
-                        stopRequested = false
-                        movementQueue.clear()
-                        executeRobotAction(Action.Stop)
-                        break
-                    }
-                    val action = movementQueue.removeAt(0)
-                    executeSingleAction(action)
-                    delay(ACTION_GAP_MS)
-                }
-            } catch (e: Exception) {
-                addLog("[ERROR] Queue execution failed: ${e.message}")
-            } finally {
-                movementExecuting = false
-            }
-        }
-    }
-
-    private suspend fun runImmediateExecutor() {
-        var currentJob: Job? = null
-        for (action in immediateActions) {
-            when (action) {
-                is Action.Stop -> {
-                    currentJob?.cancel()
-                    currentJob = null
-                    movementExecuting = false
-                    executeStop()
-                }
-                else -> {
-                    currentJob?.join()
-                    movementExecuting = true
-                    currentJob = viewModelScope.launch {
-                        executeSingleAction(action)
-                        movementExecuting = false
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun executeStop() {
-        actionSpeech(Action.Stop)?.let { ttsService.speak(it) }
-        executeRobotAction(Action.Stop)
-    }
-
-    private suspend fun executeSingleAction(action: Action) {
-        when (action) {
-            is Action.MovementAction -> {
-                executeRobotAction(action)
-            }
-            else -> {}
-        }
-    }
-
-    suspend fun executeRobotAction(action: Action) {
-        val sdk = sdkService ?: return
-        when (action) {
-            is Action.MovementAction -> action.motions.forEach { motion ->
-                motionSpeech(motion)?.let { ttsService.speak(it) }
-                when (motion) {
-                    Motion.Forward -> {
-                        addLog("[ROBOT] Move forward")
-                        sdk.moveForwards()
-                    }
-                    Motion.Backward -> {
-                        addLog("[ROBOT] Move backward")
-                        sdk.moveBackwards()
-                    }
-                    Motion.Left -> {
-                        addLog("[ROBOT] Turn left")
-                        sdk.moveLeft()
-                    }
-                    Motion.Right -> {
-                        addLog("[ROBOT] Turn right")
-                        sdk.moveRight()
-                    }
-                    Motion.Wiggle -> {
-                        addLog("[ROBOT] Wiggle")
-                        sdk.performWiggle()
-                    }
-                    Motion.Dance -> {
-                        addLog("[ROBOT] Dance")
-                        sdk.performDanceDemo()
-                    }
-                }
-                delay(ACTION_GAP_MS)
-            }
-            is Action.Stop -> { addLog("[ROBOT] Stop"); sdk.moveStop() }
-            else -> {}
-        }
-    }
+    fun submitMovementAction(action: Action) = robot.submit(action)
 
     private fun startListening() {
         silenceTimeoutJob?.cancel()
@@ -534,25 +392,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleDate(): String =
         "Today is ${SimpleDateFormat("EEEE d MMMM yyyy", Locale.getDefault()).format(Date())}."
 
-    private fun actionSpeech(action: Action): String? = when (action) {
-        is Action.Stop -> "Stopping!"
-        is Action.Undo -> "Undone!"
-        is Action.Execute -> "Executing!"
-        is Action.Clear -> "Cleared!"
-        else -> null
-    }
-
-    private fun motionSpeech(motion: Motion): String? = when (motion) {
-        Motion.Wiggle -> "Wiggle wiggle!"
-        Motion.Dance -> "Let's dance!"
-        Motion.Forward -> "Moving forward!"
-        Motion.Backward -> "Moving backward!"
-        Motion.Left -> "Turning left!"
-        Motion.Right -> "Turning right!"
-    }
-
     private fun addLog(message: String) {
         log.i(message)
+        appendLog(message)
+    }
+
+    private fun appendLog(message: String) {
         logs.add(message)
         if (logs.size > MAX_LOG_ENTRIES) {
             logs.removeRange(0, logs.size - MAX_LOG_ENTRIES)
@@ -562,6 +407,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         silenceTimeoutJob?.cancel()
         speechRecognizer?.destroy()
+        robot.onSpeak = null
+        robot.onLog = null
         ttsService.shutdown()
         llmService?.unloadModel()
         super.onCleared()
@@ -569,7 +416,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val MAX_LOG_ENTRIES = 25
-        const val ACTION_GAP_MS = 400L
         private const val POST_ACTION_GRACE_MS = 600L
         private const val SILENCE_TIMEOUT_MS = 15_000L
         private const val NO_REPLY_FALLBACK = "Sorry, I could not not answer that time. Can you ask me again?"
