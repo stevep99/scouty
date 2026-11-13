@@ -152,6 +152,77 @@ class RobotCommandParserTest {
         assertEquals(listOf(Action.MovementAction(Motion.Wiggle)), parser.parse("Shake it!").actions)
     }
 
+    // --- Verb-triggered movement interception ---
+
+    @Test
+    fun `please turn left triggers movement`() {
+        assertEquals(listOf(Action.MovementAction(Motion.Left)), parser.parse("please turn left").actions)
+    }
+
+    @Test
+    fun `go forwards triggers movement`() {
+        assertEquals(listOf(Action.MovementAction(Motion.Forward)), parser.parse("go forwards").actions)
+    }
+
+    @Test
+    fun `turn left then right parses both directions`() {
+        assertEquals(
+            listOf(Action.MovementAction(listOf(Motion.Left, Motion.Right))),
+            parser.parse("turn left then right").actions
+        )
+    }
+
+    @Test
+    fun `that's right is treated as conversation`() {
+        val result = parser.parse("that's right")
+        assertEquals("that's right", result.speech)
+        assertTrue(result.actions.isEmpty())
+    }
+
+    @Test
+    fun `direction words in conversation without a verb do not trigger`() {
+        val text = "he took at turn for the worse and now there's nothing left"
+        val result = parser.parse(text)
+        assertEquals(text, result.speech)
+        assertTrue(result.actions.isEmpty())
+    }
+
+    @Test
+    fun `left without a movement verb does not trigger`() {
+        val text = "I left my hat at home"
+        val result = parser.parse(text)
+        assertEquals(text, result.speech)
+        assertTrue(result.actions.isEmpty())
+    }
+
+    // --- Gesture commands ---
+
+    @Test
+    fun `let's dance triggers dance`() {
+        assertEquals(listOf(Action.MovementAction(Motion.Dance)), parser.parse("let's dance").actions)
+    }
+
+    @Test
+    fun `do a dance triggers dance`() {
+        assertEquals(listOf(Action.MovementAction(Motion.Dance)), parser.parse("do a dance").actions)
+    }
+
+    @Test
+    fun `long sentence mentioning dance does not trigger`() {
+        val text = "I think the dance was really fun to watch"
+        val result = parser.parse(text)
+        assertEquals(text, result.speech)
+        assertTrue(result.actions.isEmpty())
+    }
+
+    @Test
+    fun `dance is parsed once movement is triggered`() {
+        assertEquals(
+            listOf(Action.MovementAction(listOf(Motion.Left, Motion.Dance))),
+            parser.parse("turn left and do a little dance for me").actions
+        )
+    }
+
     // --- Chaining ---
 
     @Test

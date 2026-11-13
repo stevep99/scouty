@@ -24,15 +24,35 @@ class RobotCommandParser : CommandParser {
 
         val matches = mutableListOf<Match>()
 
-        for ((pattern, action) in PATTERNS) {
-            val regex = Regex(pattern, RegexOption.IGNORE_CASE)
-            regex.findAll(text).forEach { result ->
-                matches.add(Match(result.range.first, action))
+        fun collect(patterns: List<Pair<String, Action>>) {
+            for ((pattern, action) in patterns) {
+                val regex = Regex(pattern, RegexOption.IGNORE_CASE)
+                regex.findAll(text).forEach { result ->
+                    matches.add(Match(result.range.first, action))
+                }
             }
+        }
+
+        collect(STATIC_PATTERNS)
+
+        val movementTriggered = MOVEMENT_TRIGGER.containsMatchIn(text)
+        if (movementTriggered) {
+            collect(DIRECTION_PATTERNS)
+        }
+        if (movementTriggered || isGestureCommand(text)) {
+            collect(GESTURE_PATTERNS)
         }
 
         val ordered = matches.sortedBy { it.index }.map { it.action }
         return ParsedResponse(speech = text, actions = mergeMovements(ordered))
+    }
+
+    private fun isGestureCommand(text: String): Boolean {
+        val words = text.lowercase()
+            .split(Regex("[^a-z']+"))
+            .filter { it.isNotBlank() }
+        if (words.isEmpty() || words.none { it in GESTURE_WORDS }) return false
+        return words.all { it in GESTURE_WORDS || it in GESTURE_FILLERS }
     }
 
     override fun parseLlmOutput(llmText: String): ParsedResponse {
@@ -100,16 +120,10 @@ class RobotCommandParser : CommandParser {
     )
 
     companion object {
-        private val PATTERNS = listOf(
+        private val STATIC_PATTERNS = listOf(
             "\\b(get\\s*time|what(?:'s|is|\\s)+(?:the\\s+)?time|tell\\s+me\\s+the\\s+time|current\\s+time)\\b" to Action.GetTime,
             "\\b(get\\s*date|what[\\s']?s?\\s+(?:date|day)|tell\\s+me\\s+(?:the\\s+)?(?:date|day)|today)\\b" to Action.GetDate,
             "\\b(stop|halt|whoa|freeze|wait)\\b" to Action.Stop,
-            "\\b(wiggle|shake|wobble)\\b" to Action.MovementAction(Motion.Wiggle),
-            "\\b(dance)\\b" to Action.MovementAction(Motion.Dance),
-            "\\b(turn\\s+left|go\\s+left|move\\s+left|lean\\s+left|left)\\b" to Action.MovementAction(Motion.Left),
-            "\\b(turn\\s+right|go\\s+right|move\\s+right|lean\\s+right|right)\\b" to Action.MovementAction(Motion.Right),
-            "\\b(go\\s+forward|move\\s+forward|forward|ahead|forward)\\b" to Action.MovementAction(Motion.Forward),
-            "\\b(go\\s+back(?:ward)?|move\\s+back(?:ward)?|back(?:ward)?|back)\\b" to Action.MovementAction(Motion.Backward),
             "\\b(undo|remove\\s+last|take\\s+back|delete\\s+last)\\b" to Action.Undo,
             "\\b(execute|run|start|do\\s+it|begin)\\b" to Action.Execute,
             "\\b(clear|reset|empty)\\b" to Action.Clear,
@@ -120,6 +134,33 @@ class RobotCommandParser : CommandParser {
             "\\b(show\\s+me\\s+(?:the\\s+)?(face|home)\\s*screen)\\b" to Action.NavigateTo(Screen.Face),
             "\\b(go\\s+to\\s+movement)\\b" to Action.NavigateTo(Screen.Movement),
             "\\b(go\\s+(?:back\\s+)?home|go\\s+to\\s+face|show\\s+your\\s+face)\\b" to Action.NavigateTo(Screen.Face),
+        )
+
+        private val DIRECTION_PATTERNS = listOf(
+            "\\bleft\\b" to Action.MovementAction(Motion.Left),
+            "\\bright\\b" to Action.MovementAction(Motion.Right),
+            "\\b(?:forwards?|ahead|fwd)\\b" to Action.MovementAction(Motion.Forward),
+            "\\b(?:backwards?|back|reverse)\\b" to Action.MovementAction(Motion.Backward),
+        )
+
+        private val GESTURE_PATTERNS = listOf(
+            "\\b(wiggle|shake|wobble)\\b" to Action.MovementAction(Motion.Wiggle),
+            "\\b(dance)\\b" to Action.MovementAction(Motion.Dance),
+        )
+
+        private val MOVEMENT_TRIGGER = Regex(
+            "\\b(?:turn|turning|go|goes|going|move|moves|moving|lean|leans|leaning|walk|walks|walking|head|steer|roll|drive)\\s+" +
+                "(?:to\\s+the\\s+)?(?:left|right|forwards?|ahead|backwards?|back)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val GESTURE_WORDS = setOf("wiggle", "shake", "wobble", "dance")
+
+        private val GESTURE_FILLERS = setOf(
+            "please", "hey", "scouty", "ok", "okay", "now", "let", "let's", "lets", "us",
+            "time", "to", "do", "a", "an", "the", "can", "could", "would", "will", "you",
+            "i", "want", "me", "my", "for", "bit", "little", "some", "and", "then", "again",
+            "robot", "buddy", "it", "with", "all", "together", "go", "come", "on",
         )
     }
 }
