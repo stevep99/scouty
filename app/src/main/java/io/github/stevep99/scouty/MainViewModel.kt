@@ -415,7 +415,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val MAX_LOG_ENTRIES = 25
+        private const val MAX_LOG_ENTRIES = 10
         private const val POST_ACTION_GRACE_MS = 600L
         private const val SILENCE_TIMEOUT_MS = 15_000L
         private const val NO_REPLY_FALLBACK = "Sorry, I could not answer that time. Can you ask me again?"
