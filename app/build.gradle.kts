@@ -30,6 +30,10 @@ android {
             buildConfigField("String", "ROBOT_SDK", "\"io.github.stevep99.scouty.motors.sdk.ScoutyGenericRobotSdkConfig\"")
             isDefault = true
         }
+        create("freenove") {
+            dimension = "robot"
+            buildConfigField("String", "ROBOT_SDK", "\"io.github.stevep99.scouty.motors.sdk.ScoutyFreenoveRobotSdkConfig\"")
+        }
         // A133 robot build: includes the A133 movement SDK and native libraries.
         create("a133") {
             dimension = "robot"

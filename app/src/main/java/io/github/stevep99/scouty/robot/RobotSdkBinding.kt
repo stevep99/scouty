@@ -15,10 +15,8 @@ private val log = Logger.withTag("RobotSdkBinding")
 /**
  * Binds the flavor's robot SDK service and wires it into [RobotController].
  *
- * The binding is taken out on the Application context rather than an Activity, so the
- * robot stays connected while the UI is destroyed, recreated, or backgrounded. Without
- * this, `unbindService` in `Activity.onDestroy` leaves the controller with no SDK and
- * movement silently no-ops.
+ * The Application context keeps the Android service binding across Activity recreation.
+ * Freenove's TCP connection has its own lifecycle and closes when the Activity stops.
  *
  * Flavor selection is delegated to [RobotSdkConfigProvider], so builds without a robot
  * (`supportsMovement == false`) bind nothing.

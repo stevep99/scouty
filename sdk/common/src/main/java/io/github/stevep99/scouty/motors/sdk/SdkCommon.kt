@@ -1,7 +1,7 @@
 package io.github.stevep99.scouty.motors.sdk
 interface SdkCommon {
     var sdkEventListener: SdkEventListener?
-    fun moveStop()
+    suspend fun moveStop()
     suspend fun moveForwards()
     suspend fun moveBackwards()
     suspend fun moveLeft()

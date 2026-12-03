@@ -95,13 +95,11 @@ fun gamepadActionFor(keyCode: Int, mode: MovementMode): Action? = when (keyCode)
  * for [MIN_HOLD_MS]. The cost is [MIN_HOLD_MS] of latency, which is imperceptible;
  * the benefit is that a press maps to exactly one action.
  *
- * Submissions need no preemption flag: IMMEDIATE mode already hard-stops the current
- * movement, so the pad behaves like a joystick rather than queueing a press behind the
- * previous move. In QUEUE mode presses append instead, which lets the pad build a
- * routine (d-pad to add, L1 to undo, R1 to clear) and fire it with the execute button.
+ * In IMMEDIATE mode, a new gamepad movement replaces the current one. In QUEUE mode
+ * the pad builds a routine (D-pad to add, L1 to undo, R1 to clear, Y to execute).
  */
 class GamepadInput(
-    private val submit: (Action) -> Unit = { RobotController.instance.submit(it) }
+    private val submit: (Action) -> Unit = { RobotController.instance.submit(it, replaceImmediate = true) }
 ) {
 
     // Main.immediate, not Default: `pending` is written from onKeyEvent (which arrives
@@ -110,6 +108,11 @@ class GamepadInput(
     // on the main thread.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pending = HashMap<Int, Job>()
+
+    fun cancelPending() {
+        pending.values.forEach { it.cancel() }
+        pending.clear()
+    }
 
     /**
      * @return true when the key is one we own, so the caller can consume the event and
@@ -124,10 +127,15 @@ class GamepadInput(
 
         if (event.action == KeyEvent.ACTION_DOWN) {
             if (pending.containsKey(keyCode)) return true
+            val robot = RobotController.instance
+            val epoch = robot.movementEpoch
+            val available = robot.canSubmitMovement
             val job = scope.launch {
                 delay(MIN_HOLD_MS)
                 pending.remove(keyCode)
-                fire(keyCode)
+                if (keyCode == KEY_MODE_TOGGLE || (available && epoch == robot.movementEpoch)) {
+                    fire(keyCode)
+                }
             }
             pending[keyCode] = job
         } else {
@@ -154,6 +162,7 @@ class GamepadInput(
             log.i { "Gamepad: key=$keyCode no-op in current mode" }
             return
         }
+        if (action == Action.Stop) cancelPending()
         log.i { "Gamepad: $action" }
         submit(action)
     }

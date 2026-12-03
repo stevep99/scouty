@@ -70,11 +70,14 @@ fun MovementScreen(
     onMovementModeChange: (MovementMode) -> Unit,
     queue: List<Action>,
     executing: Boolean,
+    movementAvailable: Boolean,
+    requiresConnection: Boolean,
     onExecute: () -> Unit,
     onUndo: () -> Unit,
     onClear: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val showSpecialMoves = !requiresConnection
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -95,18 +98,23 @@ fun MovementScreen(
         HorizontalDivider()
         Spacer(modifier = Modifier.height(12.dp))
 
+        if (requiresConnection && !movementAvailable) {
+            Text("Connect to the robot in Settings to enable movement.")
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         // Mode toggle
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             SegmentedButton(
                 selected = movementMode == MovementMode.QUEUE,
                 onClick = { onMovementModeChange(MovementMode.QUEUE) },
-                enabled = !executing,
+                enabled = movementAvailable && !executing,
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
             ) { Text("Queue") }
             SegmentedButton(
                 selected = movementMode == MovementMode.IMMEDIATE,
                 onClick = { onMovementModeChange(MovementMode.IMMEDIATE) },
-                enabled = !executing,
+                enabled = movementAvailable && !executing,
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
             ) { Text("Immediate") }
         }
@@ -120,24 +128,24 @@ fun MovementScreen(
         ) {
             ActionButton(
                 Action.MovementAction(Motion.Forward),
-                enabled = !executing
+                enabled = movementAvailable && !executing
             ) { onAction(it) }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 ActionButton(
                     Action.MovementAction(Motion.Left),
-                    enabled = !executing
+                    enabled = movementAvailable && !executing
                 ) { onAction(it) }
-                ActionButton(Action.Stop, enabled = true) { onAction(it) }
+                ActionButton(Action.Stop, enabled = movementAvailable) { onAction(it) }
                 ActionButton(
                     Action.MovementAction(Motion.Right),
-                    enabled = !executing
+                    enabled = movementAvailable && !executing
                 ) { onAction(it) }
             }
             ActionButton(
                 Action.MovementAction(Motion.Backward),
-                enabled = !executing
+                enabled = movementAvailable && !executing
             ) { onAction(it) }
         }
 
@@ -145,18 +153,20 @@ fun MovementScreen(
 
         // Special actions + Voice
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionButton(
-                Action.MovementAction(Motion.Wiggle),
-                enabled = !executing
-            ) { onAction(it) }
-            ActionButton(
-                Action.MovementAction(Motion.Dance),
-                enabled = !executing
-            ) { onAction(it) }
+            if (showSpecialMoves) {
+                ActionButton(
+                    Action.MovementAction(Motion.Wiggle),
+                    enabled = movementAvailable && !executing
+                ) { onAction(it) }
+                ActionButton(
+                    Action.MovementAction(Motion.Dance),
+                    enabled = movementAvailable && !executing
+                ) { onAction(it) }
+            }
             // Voice button
             Button(
                 onClick = { if (isListening) onStopListening() else onStartListening() },
-                enabled = !executing,
+                enabled = movementAvailable || isListening,
                 modifier = Modifier.width(90.dp).height(72.dp),
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -179,7 +189,8 @@ fun MovementScreen(
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 if (movementMode == MovementMode.IMMEDIATE) {
-                    "Say: forward, left, right, back, stop, dance... (executed instantly)"
+                    if (showSpecialMoves) "Say forward, left, right, back, stop, or dance"
+                    else "Say forward, left, right, back, or stop"
                 } else {
                     "Say: forward, left, then forward (queued, then say execute)"
                 },
@@ -213,15 +224,15 @@ fun MovementScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = onUndo,
-                        enabled = queue.isNotEmpty() && !executing
+                        enabled = movementAvailable && queue.isNotEmpty() && !executing
                     ) { Text("Undo") }
                     OutlinedButton(
                         onClick = onClear,
-                        enabled = queue.isNotEmpty() && !executing
+                        enabled = movementAvailable && queue.isNotEmpty() && !executing
                     ) { Text("Clear") }
                     Button(
                         onClick = onExecute,
-                        enabled = queue.isNotEmpty() && !executing,
+                        enabled = movementAvailable && queue.isNotEmpty() && !executing,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
                     ) { Text("Execute (${queue.size})") }
                 }

@@ -23,17 +23,16 @@ Scouty is an AI robot companion Android app for children. It understands spoken 
 ## Architecture
 
 - `MainViewModel` orchestrates the voice pipeline: speech → command parsing → robot actions + spoken confirmation → listen again
-- `RobotController` is a process-scoped movement engine that owns the global movement queue and mode. It is deliberately not owned by the ViewModel, so robot movement can be driven from sources other than the UI (gamepad, broadcast, network) and survives the Activity being destroyed
+- The process-scoped `RobotController` owns the global movement queue and mode for voice, the Movement screen and the gamepad.
 - `RobotCommandParser` turns recognized text into `Action`s (`MovementAction` holding an ordered `List<Motion>`, `NavigateTo`, `Stop`, `GetTime`, `GetDate`, `Undo`, `Execute`, `Clear`) via regex, merging consecutive movements into one sequence and parsing LLM-returned `{"motions": [...]}` JSON. Direction words are only intercepted after a movement verb ("turn left", "go forward"); once triggered, remaining direction words in the utterance are parsed as a sequence, so "that's right" is treated as conversation. Full keyword matching applies to voice input (`parse`); LLM replies use `parseLlmOutput`, which only honors the movement JSON and speaks free-text chat verbatim — so casual replies like "how are you today?" never trigger a spurious action.
-- A global movement queue (`RobotController`) collects actions in QUEUE mode or runs them immediately in IMMEDIATE mode, from both voice and the Movement-screen D-pad
 - Remote LLM behind any OpenAI-compatible Chat Completions endpoint; configured in the Settings screen
-- Robot control goes through a proprietary SDK (`sdk/`) with suspend methods per movement, wired in per flavor via `RobotSdkConfig`. Each flavor sets a `ROBOT_SDK` build parameter; `RobotSdkConfigProvider` reflectively instantiates it at runtime. `supportsMovement` gates movement UI and SDK binding, so the `generic` build has no robot at all.
-- The A133 SDK binds on the **Application** context via `ScoutyApplication` + `RobotSdkBinding`, so the robot stays connected across Activity destruction rather than rebinding on every rotation.
-- Gamepad input arrives via `MainActivity.dispatchKeyEvent` and submits to the same `RobotController` entry point as voice, so a controller press and a spoken command are indistinguishable downstream.
+- Robot control goes through a flavor-specific bound service with suspend methods per movement, wired in per flavor via `RobotSdkConfig`. Each flavor sets a `ROBOT_SDK` build parameter; `RobotSdkConfigProvider` reflectively instantiates it at runtime. `supportsMovement` gates movement UI and SDK binding, so the `generic` build has no robot at all.
+- `ScoutyApplication` and `RobotSdkBinding` keep the Android SDK service bound across Activity recreation. Freenove closes its TCP connection when Scouty goes into the background.
+- Gamepad input arrives via `MainActivity.dispatchKeyEvent`. In IMMEDIATE mode, a gamepad movement replaces the active move after it stops. Voice and screen movement requests run in order.
 
 ## Gamepad
 
-Plug a USB controller into the robot and Scouty will drive it directly. No pairing or setup — the app reads the pad as a standard Android gamepad while it has focus.
+Plug a USB controller into the Android device running Scouty. The app reads it as a standard Android gamepad while it has focus.
 
 | Control | Action |
 |---|---|
@@ -50,17 +49,18 @@ A full routine is drivable without touching the screen: d-pad to add moves, L1 t
 
 Notes:
 
-- **Movement only works on the `a133` build.** The `generic` tablet build has no robot, so pad presses parse fine but move nothing.
+- **Gamepad movement works on A133 and connected Freenove builds.** Wiggle and dance require A133.
 - **Analog sticks are ignored.** They drift 1-3 counts at rest on a 0-255 range, which is enough to cause phantom movement.
-- **Input is not active when Scouty isn't in the foreground.** Movement *execution* survives the Activity being destroyed, but the OS only delivers key events to the focused window. Fully background remote control would need a foreground service.
+- **Gamepad input requires the focused Scouty window.** A133 can finish an active move after the Activity closes. Freenove attempts to stop before disconnecting when the Activity stops.
 
 ## Build
 
-Scouty uses two build flavors on a `robot` dimension:
+Scouty uses three build flavors on the `robot` dimension.
 
 ```bash
 ./gradlew assembleGenericDebug    # Default (tablet/generic) build — no robot movement
 ./gradlew assembleA133Debug       # A133 robot build — movement + proprietary native SDK
+./gradlew assembleFreenoveDebug   # Raspberry Pi Freenove car over Wi-Fi
 ```
 
 `generic` (the default) runs on any tablet with no robot attached and ships all ABIs (minSdk 26, targetSdk 36); `a133` adds the A133 movement SDK and native libraries, restricted to `armeabi-v7a` (32-bit ARM) since the A133 native SDK is only built for that ABI.
@@ -71,13 +71,21 @@ Scouty uses two build flavors on a `robot` dimension:
 > own vendor copy into `sdk/a133/src/main/jniLibs/armeabi-v7a/`. The `generic` 
 > build is unaffected.
 
-Unit tests: `./gradlew testGenericDebugUnitTest` (generic) or `./gradlew testA133DebugUnitTest` (a133).
+Run the corresponding tests with `./gradlew testGenericDebugUnitTest testA133DebugUnitTest testFreenoveDebugUnitTest`.
+
+## Freenove 4WD Smart Car
+
+Run the Freenove server on the Raspberry Pi and put the Android device on the same trusted LAN. Close the Freenove desktop or mobile client first because the server accepts one command client. In Scouty **Settings**, scroll to **Freenove**, enter the Pi's LAN hostname or IPv4 address in **Host**, then tap **Connect**. Scouty saves the host and connects to TCP port 5000. The command connection is independent of the LLM endpoint.
+
+Open **Movement** for the D-pad, voice input and the movement queue. Forward, backward, left and right each send a 350 ms pulse at an initial duty of 1000. Stop interrupts current movement and clears pending commands. Disconnect and app backgrounding attempt to stop the car before closing the connection. Tap Connect again when ready to drive.
+
+Test with the wheels lifted first to confirm direction, speed and stopping on your hardware. Verify the Pi server stops the motors after an abrupt connection loss, since Scouty can only send Stop over a working connection. The command protocol is unauthenticated. Camera, servo controls, line following, dance and wiggle are outside this milestone.
 
 ## LLM
 
 For natural language chat, Scouty needs access to a running LLM server speaking the OpenAI Chat Completions API. You can run this locally on a machine in the same network or use a cloud-based service.
 
-To configure Scouty, open the **Settings** screen and tap the **LLM Settings** button (top-right, left of Menu) to open the endpoint panel. Fill in:
+In **Settings**, scroll to **LLM settings** and fill in these fields.
 
 - **Base URL** — e.g. `http://your-local-ip-address:8080/v1`
 - **API key** — only needed for cloud services; leave blank for local servers

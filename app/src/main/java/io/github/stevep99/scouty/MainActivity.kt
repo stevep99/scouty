@@ -110,6 +110,8 @@ class MainActivity : ComponentActivity() {
                             movementMode = vm.movementMode,
                             onMovementModeChange = { mode -> vm.changeMovementMode(mode) },
                             queue = vm.movementQueue,
+                            movementAvailable = vm.movementAvailable,
+                            requiresConnection = vm.robotConnectionState != null,
                             executing = vm.movementExecuting,
                             onExecute = { vm.submitMovementAction(Action.Execute) },
                             onUndo = { vm.submitMovementAction(Action.Undo) },
@@ -133,6 +135,11 @@ class MainActivity : ComponentActivity() {
                             onStartListening = { vm.startListeningFromButton() },
                             onOpenMenu = { vm.navigateTo(Screen.Menu) },
                             logs = vm.logs,
+                            robotConnectionState = vm.robotConnectionState,
+                            robotHost = vm.robotHost,
+                            onRobotHostChange = vm::updateRobotHost,
+                            onConnectRobot = vm::connectRobot,
+                            onDisconnectRobot = vm::disconnectRobot,
                             modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding)
                         )
                     }
@@ -150,5 +157,11 @@ class MainActivity : ComponentActivity() {
                 permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
+    }
+
+    override fun onStop() {
+        gamepadInput.cancelPending()
+        vm.disconnectRobot()
+        super.onStop()
     }
 }

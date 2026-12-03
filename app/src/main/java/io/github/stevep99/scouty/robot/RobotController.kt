@@ -8,13 +8,19 @@ import co.touchlab.kermit.Logger
 import io.github.stevep99.scouty.core.Action
 import io.github.stevep99.scouty.core.Motion
 import io.github.stevep99.scouty.core.MovementMode
+import io.github.stevep99.scouty.motors.sdk.NetworkRobotConnection
+import io.github.stevep99.scouty.motors.sdk.RobotConnectionState
+import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
 import io.github.stevep99.scouty.motors.sdk.SdkCommon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -27,16 +33,32 @@ private val log = Logger.withTag("RobotController")
  * than the UI (gamepad, broadcast receiver, network server), and those must keep working
  * while the Activity is destroyed or in the background.
  *
- * Every state mutation happens on the main thread. [submit] is the only entry point and
- * is safe to call from any thread; UI callers run inline thanks to `Main.immediate`.
+ * Every state mutation happens on the main thread. [submit] accepts actions from any
+ * thread. UI callers run inline via `Main.immediate`.
  */
 class RobotController private constructor() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val immediateActions = Channel<Action>(Channel.UNLIMITED)
+    private var boundSdk by mutableStateOf<SdkCommon?>(null)
+    private val networkRobot get() = boundSdk as? NetworkRobotConnection
+    private var connectionObserver: Job? = null
 
-    private var sdkService: SdkCommon? = null
-    private var stopRequested = false
+    var connectionState by mutableStateOf<RobotConnectionState?>(null)
+        private set
+
+    val movementAvailable: Boolean
+        get() = (!RobotSdkConfigProvider.instance.supportsMovement || boundSdk != null) &&
+            (connectionState == null || connectionState == RobotConnectionState.Connected)
+
+    val canSubmitMovement: Boolean
+        get() = movementAvailable &&
+            networkRobot?.let { it.connectionState.value == RobotConnectionState.Connected } != false
+
+    var movementEpoch = 0
+        private set
+    private val immediateActions = ArrayDeque<Action.MovementAction>()
+    private var movementJob: Job? = null
+    private var stopping = false
 
     var movementMode by mutableStateOf(MovementMode.IMMEDIATE)
         private set
@@ -50,147 +72,179 @@ class RobotController private constructor() {
     /** Sink for the activity log, supplied by the UI layer. */
     var onLog: ((String) -> Unit)? = null
 
-    init {
-        scope.launch { runImmediateExecutor() }
-    }
-
     fun attachSdk(service: SdkCommon) {
         scope.launch {
-            sdkService = service
+            if (boundSdk === service) return@launch
+            connectionObserver?.cancel()
+            cancelMovementWork()
+            boundSdk = service
+            val network = networkRobot
+            connectionState = network?.connectionState?.value
+            connectionObserver = network?.let { robot ->
+                scope.launch {
+                    robot.connectionState.collect { state ->
+                        connectionState = state
+                        if (state != RobotConnectionState.Connected) cancelMovementWork()
+                        if (state is RobotConnectionState.Error) addLog("[ROBOT] ${state.message}")
+                    }
+                }
+            }
             addLog("[SDK] Robot service connected")
         }
     }
 
     fun detachSdk() {
         scope.launch {
-            sdkService = null
+            connectionObserver?.cancel()
+            connectionObserver = null
+            if (networkRobot != null) connectionState = RobotConnectionState.Disconnected
+            boundSdk = null
+            cancelMovementWork()
             addLog("[SDK] Robot service disconnected")
         }
     }
 
+    fun connect(host: String) {
+        scope.launch {
+            networkRobot?.let { robot ->
+                robot.connect(host)
+                connectionState = robot.connectionState.value
+            }
+        }
+    }
+
+    fun disconnect() {
+        scope.launch {
+            val robot = networkRobot ?: return@launch
+            robot.disconnect()
+            connectionState = robot.connectionState.value
+            cancelMovementWork()
+        }
+    }
+
+    private fun cancelMovementWork() {
+        movementEpoch++
+        movementQueue.clear()
+        immediateActions.clear()
+        if (!stopping) movementJob?.cancel()
+    }
+
     fun setMode(mode: MovementMode) {
         scope.launch {
+            if (movementExecuting || stopping) return@launch
             movementMode = mode
             addLog("[MOVEMENT] Mode: ${mode.name.lowercase()}")
         }
     }
 
-    /**
-     * The single entry point for robot movement, from any thread.
-     *
-     * [movementMode] decides how a submitted action is treated:
-     *
-     * - **QUEUE** appends to the pending queue for later, nothing runs until `Execute`.
-     *   This is the one mode for building a multi-step program.
-     * - **IMMEDIATE** acts at once: any movement already running is hard-stopped and this
-     *   action starts immediately. Sequential behaviour is what QUEUE is for, so making a
-     *   press wait behind the previous move would only ever surprise.
-     *
-     * `Stop` is honoured in both modes and cancels in-flight work.
-     */
-    fun submit(action: Action) {
-        scope.launch {
-            when (action) {
-                is Action.MovementAction, is Action.Stop -> when (movementMode) {
-                    MovementMode.QUEUE -> queueCommand(action)
-                    MovementMode.IMMEDIATE -> immediateActions.send(action)
-                }
-                Action.Undo, Action.Execute, Action.Clear -> queueCommand(action)
-                else -> {}
-            }
-        }
+    /** Submits voice, screen or gamepad actions on the controller's owning dispatcher. */
+    fun submit(action: Action, replaceImmediate: Boolean = false) {
+        scope.launch { submitOnMain(action, replaceImmediate) }
     }
 
-    private fun queueCommand(action: Action) {
+    private fun submitOnMain(action: Action, replaceImmediate: Boolean) {
+        if (action == Action.Stop) {
+            stopMovement()
+            return
+        }
+        if (!canSubmitMovement || stopping) return
         when (action) {
-            is Action.MovementAction -> movementQueue.add(action)
+            is Action.MovementAction -> {
+                val motions = if (networkRobot != null) {
+                    action.motions.filterNot { it == Motion.Dance || it == Motion.Wiggle }
+                } else {
+                    action.motions
+                }
+                if (motions.size != action.motions.size) {
+                    val message = "Dance and wiggle are unavailable on Freenove."
+                    addLog("[ROBOT] $message")
+                    if (motions.isEmpty()) onSpeak?.invoke(message)
+                }
+                if (motions.isEmpty()) return
+                val movement = Action.MovementAction(motions)
+                if (movementMode == MovementMode.QUEUE) {
+                    movementQueue.add(movement)
+                } else {
+                    val preempt = replaceImmediate && movementJob?.isActive == true
+                    if (preempt) {
+                        immediateActions.clear()
+                        movementJob?.cancel()
+                    }
+                    immediateActions.addLast(movement)
+                    runMovements(MovementMode.IMMEDIATE, preempt)
+                }
+            }
             Action.Undo -> if (movementQueue.isNotEmpty()) {
                 movementQueue.removeAt(movementQueue.lastIndex)
                 addLog("[MOVEMENT] Undo — removed last action")
             }
             Action.Clear -> movementQueue.clear()
-            Action.Execute -> runQueue()
-            Action.Stop -> {
-                movementQueue.clear()
-                stopRequested = true
-                scope.launch { executeStop() }
-            }
-            else -> {}
+            Action.Execute -> if (movementQueue.isNotEmpty()) runMovements(MovementMode.QUEUE)
+            else -> Unit
         }
     }
 
-    private fun runQueue() {
-        if (movementExecuting || movementQueue.isEmpty()) return
-        scope.launch {
+    private fun runMovements(mode: MovementMode, preempt: Boolean = false) {
+        val previous = movementJob
+        if (previous?.isActive == true) return
+        movementJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // A replacement may itself be replaced. Keep the join chain until pulse cleanup ends.
+            withContext(NonCancellable) { previous?.join() }
+            ensureActive()
             movementExecuting = true
             try {
-                while (movementQueue.isNotEmpty()) {
-                    if (stopRequested) {
-                        stopRequested = false
-                        movementQueue.clear()
-                        executeRobotAction(Action.Stop)
-                        break
-                    }
-                    val action = movementQueue.removeAt(0)
-                    executeSingleAction(action)
-                    delay(ACTION_GAP_MS)
+                if (preempt && canSubmitMovement) executeRobotAction(Action.Stop)
+                while (canSubmitMovement) {
+                    val action = when (mode) {
+                        MovementMode.IMMEDIATE -> immediateActions.removeFirstOrNull()
+                        MovementMode.QUEUE -> movementQueue.firstOrNull()?.also {
+                            movementQueue.removeAt(0)
+                        }
+                    } ?: break
+                    executeRobotAction(action)
+                    if (mode == MovementMode.QUEUE) delay(ACTION_GAP_MS)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                addLog("[ERROR] Queue execution failed: ${e.message}")
+                addLog("[ERROR] Movement failed: ${e.message}")
             } finally {
                 movementExecuting = false
             }
         }
     }
 
-    private suspend fun runImmediateExecutor() {
-        var currentJob: Job? = null
-        for (action in immediateActions) {
-            when (action) {
-                is Action.Stop -> {
-                    currentJob?.cancel()
-                    currentJob = null
-                    movementExecuting = false
-                    executeStop()
+    private fun stopMovement() {
+        if (stopping) return
+        val previous = movementJob
+        cancelMovementWork()
+        val stopEpoch = movementEpoch
+        stopping = true
+        movementJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                previous?.join()
+                movementExecuting = true
+                if (stopEpoch == movementEpoch && canSubmitMovement) {
+                    executeRobotAction(Action.Stop)
+                    onSpeak?.invoke("Stopping!")
                 }
-                else -> {
-                    // IMMEDIATE means "act now", so stop whatever is still running.
-                    // Cancelling mid-`delay()` skips the SDK's trailing dcmotorStop(),
-                    // so the motors have to be stopped explicitly or they keep running.
-                    if (currentJob?.isActive == true) {
-                        currentJob?.cancel()
-                        currentJob = null
-                        executeRobotAction(Action.Stop)
-                    }
-                    movementExecuting = true
-                    currentJob = scope.launch {
-                        executeSingleAction(action)
-                        movementExecuting = false
-                    }
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                addLog("[ERROR] Stop failed: ${e.message}")
+            } finally {
+                movementExecuting = false
+                stopping = false
             }
         }
     }
 
-    private suspend fun executeStop() {
-        onSpeak?.invoke("Stopping!")
-        executeRobotAction(Action.Stop)
-    }
-
-    private suspend fun executeSingleAction(action: Action) {
-        when (action) {
-            is Action.MovementAction -> executeRobotAction(action)
-            else -> {}
-        }
-    }
-
     private suspend fun executeRobotAction(action: Action) {
-        val sdk = sdkService ?: return
+        val sdk = boundSdk ?: return
         when (action) {
             is Action.MovementAction -> action.motions.forEach { motion ->
-                motionSpeech(motion)?.let { onSpeak?.invoke(it) }
+                if (!canSubmitMovement) return
+                onSpeak?.invoke(motionSpeech(motion))
                 when (motion) {
                     Motion.Forward -> {
                         addLog("[ROBOT] Move forward")
@@ -219,15 +273,12 @@ class RobotController private constructor() {
                 }
                 delay(ACTION_GAP_MS)
             }
-            is Action.Stop -> {
-                addLog("[ROBOT] Stop")
-                sdk.moveStop()
-            }
+            is Action.Stop -> { addLog("[ROBOT] Stop"); sdk.moveStop() }
             else -> {}
         }
     }
 
-    private fun motionSpeech(motion: Motion): String? = when (motion) {
+    private fun motionSpeech(motion: Motion): String = when (motion) {
         Motion.Wiggle -> "Wiggle wiggle!"
         Motion.Dance -> "Let's dance!"
         Motion.Forward -> "Moving forward!"

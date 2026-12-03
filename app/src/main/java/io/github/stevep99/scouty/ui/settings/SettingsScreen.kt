@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stevep99.scouty.core.ScoutyState
+import io.github.stevep99.scouty.motors.sdk.RobotConnectionState
 
 @Composable
 fun SettingsScreen(
@@ -55,6 +56,11 @@ fun SettingsScreen(
     onStartListening: () -> Unit,
     onOpenMenu: () -> Unit,
     logs: List<String>,
+    robotConnectionState: RobotConnectionState?,
+    robotHost: String,
+    onRobotHostChange: (String) -> Unit,
+    onConnectRobot: () -> Unit,
+    onDisconnectRobot: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
@@ -89,6 +95,17 @@ fun SettingsScreen(
                 StatusChip("TTS", ttsReady)
                 StatusChip("LLM", llmReady)
                 StatusChip("STT", sttReady)
+                if (robotConnectionState != null) {
+                    Text(
+                        text = "Freenove: ${robotConnectionState.statusLabel}",
+                        color = when (robotConnectionState) {
+                            RobotConnectionState.Connected -> Color(0xFF4CAF50)
+                            is RobotConnectionState.Error -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        fontSize = 13.sp
+                    )
+                }
                 Text("State: $currentState", fontSize = 13.sp)
                 if (currentState == ScoutyState.Listening) {
                     Text("REC", color = Color(0xFFF44336), fontSize = 13.sp, fontFamily = FontFamily.Monospace)
@@ -158,6 +175,42 @@ fun SettingsScreen(
             )
             Button(onClick = onConnectLlm, enabled = llmBaseUrl.isNotBlank()) {
                 Text("Connect")
+            }
+        }
+
+        if (robotConnectionState != null) {
+            SettingsSection("Freenove") {
+                val canConnect = robotConnectionState == RobotConnectionState.Disconnected ||
+                    robotConnectionState is RobotConnectionState.Error
+                OutlinedTextField(
+                    value = robotHost,
+                    onValueChange = onRobotHostChange,
+                    label = { Text("Host") },
+                    placeholder = { Text("Hostname or IPv4 address") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    enabled = canConnect
+                )
+                Text(
+                    if (robotConnectionState is RobotConnectionState.Error) {
+                        "${robotConnectionState.statusLabel}. ${robotConnectionState.message}"
+                    } else {
+                        robotConnectionState.statusLabel
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (canConnect) {
+                    Button(onClick = onConnectRobot, enabled = robotHost.isNotBlank()) {
+                        Text("Connect")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onDisconnectRobot,
+                        enabled = robotConnectionState != RobotConnectionState.Disconnecting
+                    ) {
+                        Text("Disconnect")
+                    }
+                }
             }
         }
 
@@ -270,3 +323,12 @@ private fun StatusChip(label: String, ready: Boolean) {
         fontSize = 13.sp
     )
 }
+
+private val RobotConnectionState.statusLabel: String
+    get() = when (this) {
+        RobotConnectionState.Disconnected -> "Disconnected"
+        RobotConnectionState.Connecting -> "Connecting…"
+        RobotConnectionState.Connected -> "Connected"
+        RobotConnectionState.Disconnecting -> "Disconnecting…"
+        is RobotConnectionState.Error -> "Connection failed"
+    }

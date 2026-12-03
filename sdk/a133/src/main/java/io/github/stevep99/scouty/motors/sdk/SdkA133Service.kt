@@ -19,7 +19,7 @@ class SdkA133Service: SdkService() {
         super.onDestroy()
         log.v("onDestroy")
     }
-    override fun moveStop() {
+    override suspend fun moveStop() {
         JniCmd.getInstance().dcmotorStop()
     }
     override suspend fun moveForwards() {

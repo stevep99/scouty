@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.stevep99.scouty.command.RobotCommandParser
@@ -15,6 +16,7 @@ import io.github.stevep99.scouty.core.ScoutyState
 import io.github.stevep99.scouty.llm.LlmSettings
 import io.github.stevep99.scouty.llm.LlmService
 import io.github.stevep99.scouty.llm.RemoteLlmService
+import io.github.stevep99.scouty.motors.sdk.RobotConnectionState
 import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
 import io.github.stevep99.scouty.robot.RobotController
 import io.github.stevep99.scouty.speech.AndroidSpeechRecognizer
@@ -40,8 +42,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val commandParser = RobotCommandParser()
     private var speechRecognizer: SpeechRecognizer? = null
     private var llmService: LlmService? = null
-
     private val robot = RobotController.instance
+    private val robotSettings = application.getSharedPreferences("robot_settings", 0)
+    var robotHost by mutableStateOf(robotSettings.getString("host", "").orEmpty())
+        private set
+    private var robotHostError by mutableStateOf<RobotConnectionState.Error?>(null)
+    val robotConnectionState get() = robotHostError ?: robot.connectionState
+    val movementAvailable get() = robot.movementAvailable
+    private val canSubmitMovement get() = robot.canSubmitMovement
+    private val movementEpoch get() = robot.movementEpoch
+
+    private val speakMovement: (String) -> Unit = { ttsService.speak(it) }
+    private val logMovement: (String) -> Unit = { appendLog(it) }
 
     // Whether this build has a physical robot (movement SDK). Resolved from the build parameter ROBOT_SDK.
     val supportsMovement: Boolean = RobotSdkConfigProvider.instance.supportsMovement
@@ -67,18 +79,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var movementVoiceText by mutableStateOf<String?>(null)
         private set
-
-    val movementMode: MovementMode get() = robot.movementMode
+    val movementMode get() = robot.movementMode
     val movementQueue: List<Action> get() = robot.movementQueue
-    val movementExecuting: Boolean get() = robot.movementExecuting
+    val movementExecuting get() = robot.movementExecuting
 
     private var silenceTimeoutJob: Job? = null
     private var voiceSession = 0
 
     init {
         ttsService.setOnReadyListener { ttsReady = true }
-        robot.onSpeak = { ttsService.speak(it) }
-        robot.onLog = { appendLog(it) }
+        robot.onSpeak = speakMovement
+        robot.onLog = logMovement
+        viewModelScope.launch {
+            snapshotFlow { robot.connectionState }.collect { state ->
+                if (state != null && state != RobotConnectionState.Connected && movementListening) {
+                    stopMovementListening()
+                }
+            }
+        }
 
         if (llmSettings.isConfigured()) {
             connectLlm()
@@ -91,6 +109,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speechRecognizer = AndroidSpeechRecognizer(getApplication())
         sttReady = true
         addLog("[STT] Android speech recognizer ready")
+    }
+
+    fun updateRobotHost(host: String) {
+        robotHost = host
+        robotHostError = null
+    }
+
+    fun connectRobot() {
+        val host = robotHost.trim()
+        if (!HOST_PATTERN.matches(host)) {
+            robotHostError = RobotConnectionState.Error("Enter a LAN hostname or IPv4 address")
+            return
+        }
+        robotHostError = null
+        robotHost = host
+        robotSettings.edit().putString("host", host).apply()
+        robot.connect(host)
+    }
+
+    fun disconnectRobot() {
+        if (robot.connectionState == null) return
+        robot.disconnect()
+        if (movementListening) stopMovementListening()
     }
 
     fun navigateTo(screen: Screen) {
@@ -184,22 +225,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun changeMovementMode(mode: MovementMode) = robot.setMode(mode)
 
     fun startMovementListening() {
-        if (movementListening) return
+        if (movementListening || !canSubmitMovement) return
         if (!sttReady) {
             addLog("[ERROR] STT not ready")
             return
         }
 
+        val epoch = movementEpoch
         movementListening = true
         addLog("[STT] Movement voice listening...")
 
         speechRecognizer?.startListening(object : SpeechResultListener {
             override fun onResult(text: String) {
+                if (!movementListening) return
+                if (epoch != movementEpoch) {
+                    movementListening = false
+                    return
+                }
                 addLog("[SPEECH] $text")
                 movementVoiceText = text
 
                 val parsed = commandParser.parse(text)
-                parsed.actions.forEach { submitMovementAction(it) }
+                if (Action.Stop in parsed.actions) {
+                    submitMovementAction(Action.Stop)
+                } else {
+                    parsed.actions.forEach { submitMovementAction(it) }
+                }
 
                 val isTerminating = parsed.actions.any { it in TERMINATING_ACTIONS }
                 if (isTerminating) {
@@ -208,18 +259,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     movementListening = false
                     viewModelScope.launch {
                         delay(100)
-                        startMovementListening()
+                        if (epoch == movementEpoch && currentScreen == Screen.Movement) {
+                            startMovementListening()
+                        }
                     }
                 }
             }
 
             override fun onError(error: String) {
+                if (epoch != movementEpoch) {
+                    movementListening = false
+                    return
+                }
                 addLog("[STT] $error")
                 if (error in CONTINUABLE_ERRORS && movementListening) {
                     movementListening = false
                     viewModelScope.launch {
                         delay(100)
-                        startMovementListening()
+                        if (epoch == movementEpoch && currentScreen == Screen.Movement) {
+                            startMovementListening()
+                        }
                     }
                 } else {
                     movementListening = false
@@ -253,7 +312,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         movementVoiceText = null
     }
 
-    fun submitMovementAction(action: Action) = robot.submit(action)
+    fun submitMovementAction(action: Action) {
+        if (action == Action.Stop && movementListening) stopMovementListening()
+        robot.submit(action)
+    }
 
     private fun startListening() {
         silenceTimeoutJob?.cancel()
@@ -261,13 +323,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         addLog("[STT] Listening...")
 
         val session = ++voiceSession
+        val epoch = movementEpoch.takeIf { canSubmitMovement }
 
         speechRecognizer?.startListening(object : SpeechResultListener {
             override fun onResult(text: String) {
                 if (session != voiceSession) return
                 addLog("[SPEECH] $text")
                 silenceTimeoutJob?.cancel()
-                runPipeline(text)
+                runPipeline(text, epoch)
             }
 
             override fun onError(error: String) {
@@ -291,7 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         silenceTimeoutJob?.cancel()
     }
 
-    private fun runPipeline(userMessage: String) {
+    private fun runPipeline(userMessage: String, epoch: Int?) {
         currentState = ScoutyState.Thinking
 
         val response = commandParser.parse(userMessage)
@@ -300,7 +363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             addLog("[RESPONSE] $response")
             viewModelScope.launch {
                 try {
-                    val speech = handlePipelineActions(response.actions)
+                    val speech = handlePipelineActions(response.actions, epoch)
                     if (!speech.isNullOrBlank()) speakAndListen(speech) else {
                         delay(POST_ACTION_GRACE_MS)
                         startListening()
@@ -331,7 +394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val llmParsed = commandParser.parseLlmOutput(rawResponse)
                 addLog("[PARSE] speech=\"${llmParsed.speech}\" actions=${llmParsed.actions}")
 
-                val speech = handlePipelineActions(llmParsed.actions)
+                val speech = handlePipelineActions(llmParsed.actions, epoch)
                 val finalSpeech = if (llmParsed.actions.isNotEmpty()) speech else llmParsed.speech.ifBlank { null }
 
                 if (!finalSpeech.isNullOrBlank()) speakAndListen(finalSpeech) else {
@@ -362,12 +425,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ttsService.speak(text)
     }
 
-    private suspend fun handlePipelineActions(actions: List<Action>): String? {
+    private suspend fun handlePipelineActions(actions: List<Action>, epoch: Int?): String? {
         val speechParts = mutableListOf<String>()
+        val hasStop = Action.Stop in actions
+        if (hasStop && epoch == movementEpoch) submitMovementAction(Action.Stop)
         for (action in actions) {
             when (action) {
                 is Action.MovementAction, is Action.Stop,
-                is Action.Undo, is Action.Execute, is Action.Clear -> submitMovementAction(action)
+                is Action.Undo, is Action.Execute, is Action.Clear -> {
+                    if (!hasStop && epoch == movementEpoch) submitMovementAction(action)
+                }
                 is Action.GetTime -> speechParts.add(handleTime())
                 is Action.GetDate -> speechParts.add(handleDate())
                 is Action.NavigateTo -> {
@@ -407,14 +474,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         silenceTimeoutJob?.cancel()
         speechRecognizer?.destroy()
-        robot.onSpeak = null
-        robot.onLog = null
+        if (robot.onSpeak === speakMovement) robot.onSpeak = null
+        if (robot.onLog === logMovement) robot.onLog = null
         ttsService.shutdown()
         llmService?.unloadModel()
         super.onCleared()
     }
 
     companion object {
+        private val HOST_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
         private const val MAX_LOG_ENTRIES = 10
         private const val POST_ACTION_GRACE_MS = 600L
         private const val SILENCE_TIMEOUT_MS = 15_000L
