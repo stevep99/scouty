@@ -77,9 +77,15 @@ Run the corresponding tests with `./gradlew testGenericDebugUnitTest testA133Deb
 
 Run the Freenove server on the Raspberry Pi and put the Android device on the same trusted LAN. Close the Freenove desktop or mobile client first because the server accepts one command client. In Scouty **Settings**, scroll to **Freenove**, enter the Pi's LAN hostname or IPv4 address in **Host**, then tap **Connect**. Scouty saves the host and connects to TCP port 5000. The command connection is independent of the LLM endpoint.
 
-Open **Movement** for the D-pad, voice input and the movement queue. Forward, backward, left and right each send a 350 ms pulse at an initial duty of 1000. Stop interrupts current movement and clears pending commands. Disconnect and app backgrounding attempt to stop the car before closing the connection. Tap Connect again when ready to drive.
+Open **Movement** for the D-pad, voice input and the movement queue. Forward, backward, left and right each send a 350 ms pulse. Straight moves use duty 1000 and turns use duty 1500. Stop interrupts current movement and clears pending commands. Disconnect and app backgrounding attempt to stop the car before closing the connection. Tap Connect again when ready to drive.
 
-Test with the wheels lifted first to confirm direction, speed and stopping on your hardware. Verify the Pi server stops the motors after an abrupt connection loss, since Scouty can only send Stop over a working connection. The command protocol is unauthenticated. Camera, servo controls, line following, dance and wiggle are outside this milestone.
+Use **Queue** to build a sequence, **Immediate** for short individual moves, and **Drive** for real-time touch control. In Drive, hold an arrow to move, release to stop, and use the live preview to steer. Drive requires the companion Freenove server update that replies to `@DRIVE?`. Scouty shows a message in Drive if the running server does not confirm support. Restart that server after deploying the update. If Drive refreshes stop for 400 ms, the Pi stops the motors and closes the command connection.
+
+On **Movement**, open **Camera** to view the live feed and use the **Pan** and **Tilt** sliders. Video uses TCP port 8000 independently of the command connection. The sliders start at a nominal 90° and send positions from 30° to 150°.
+
+Select **Line follow** to hand steering to the Pi’s IR sensors. Scouty clears the movement queue and disables manual driving while line follow is requested. Select **Manual** or press **Stop** to return to manual control.
+
+Test with the wheels lifted first to confirm direction, speed, stopping and servo travel on your hardware. Verify the Pi server stops the motors after an abrupt connection loss, since Scouty can only send Stop over a working connection. The command protocol is unauthenticated. Dance, wiggle, mecanum strafing, and the Pi’s other autonomous modes are outside this release.
 
 ## LLM
 

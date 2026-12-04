@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.stevep99.scouty.command.RobotCommandParser
 import io.github.stevep99.scouty.core.Action
+import io.github.stevep99.scouty.core.Motion
 import io.github.stevep99.scouty.core.MovementMode
 import io.github.stevep99.scouty.core.Screen
 import io.github.stevep99.scouty.core.ScoutyState
@@ -44,11 +45,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var llmService: LlmService? = null
     private val robot = RobotController.instance
     private val robotSettings = application.getSharedPreferences("robot_settings", 0)
+    private val savedMovementMode: MovementMode
+        get() {
+            val saved = robotSettings.getString("movement_mode", null)
+            return MovementMode.entries.firstOrNull { it.name == saved } ?: MovementMode.IMMEDIATE
+        }
     var robotHost by mutableStateOf(robotSettings.getString("host", "").orEmpty())
         private set
     private var robotHostError by mutableStateOf<RobotConnectionState.Error?>(null)
     val robotConnectionState get() = robotHostError ?: robot.connectionState
     val movementAvailable get() = robot.movementAvailable
+    val supportsDrive get() = robot.supportsDrive
+    val driveReady get() = robot.driveReady
+    val driveStatus get() = robot.driveStatus
+    fun beginDrive(motion: Motion) = robot.beginDrive(motion)
+    fun endDrive(motion: Motion) = robot.endDrive(motion)
+    val robotCamera get() = robot.camera
+    val supportsLineFollowing get() = robot.supportsLineFollowing
+    val lineFollowing get() = robot.lineFollowing
+
+    fun setLineFollowing(enabled: Boolean) = robot.requestLineFollowing(enabled)
     private val canSubmitMovement get() = robot.canSubmitMovement
     private val movementEpoch get() = robot.movementEpoch
 
@@ -98,6 +114,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        if (savedMovementMode != MovementMode.DRIVE) robot.setMode(savedMovementMode)
+        viewModelScope.launch {
+            snapshotFlow { currentScreen == Screen.Movement && supportsDrive }.collect { canRestoreDrive ->
+                if (canRestoreDrive && savedMovementMode == MovementMode.DRIVE) {
+                    robot.setMode(MovementMode.DRIVE)
+                }
+            }
+        }
+
         if (llmSettings.isConfigured()) {
             connectLlm()
         } else {
@@ -135,6 +160,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateTo(screen: Screen) {
+        if (currentScreen == Screen.Movement && screen != Screen.Movement && movementMode == MovementMode.DRIVE) {
+            robot.setMode(MovementMode.IMMEDIATE)
+        }
         if (screen == Screen.Movement && !supportsMovement) {
             addLog("[NAV] Movement screen not available in this build")
             return
@@ -222,7 +250,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         addLog("[ERROR] Microphone permission denied")
     }
 
-    fun changeMovementMode(mode: MovementMode) = robot.setMode(mode)
+    fun changeMovementMode(mode: MovementMode) = robot.setMode(mode) {
+        robotSettings.edit().putString("movement_mode", mode.name).apply()
+    }
 
     fun startMovementListening() {
         if (movementListening || !canSubmitMovement) return

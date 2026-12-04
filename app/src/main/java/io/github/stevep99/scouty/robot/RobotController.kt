@@ -8,7 +8,10 @@ import co.touchlab.kermit.Logger
 import io.github.stevep99.scouty.core.Action
 import io.github.stevep99.scouty.core.Motion
 import io.github.stevep99.scouty.core.MovementMode
+import io.github.stevep99.scouty.motors.sdk.ContinuousDriveRobot
+import io.github.stevep99.scouty.motors.sdk.LineFollowingRobot
 import io.github.stevep99.scouty.motors.sdk.NetworkRobotConnection
+import io.github.stevep99.scouty.motors.sdk.RobotCamera
 import io.github.stevep99.scouty.motors.sdk.RobotConnectionState
 import io.github.stevep99.scouty.motors.sdk.RobotSdkConfigProvider
 import io.github.stevep99.scouty.motors.sdk.SdkCommon
@@ -36,12 +39,27 @@ private val log = Logger.withTag("RobotController")
  * Every state mutation happens on the main thread. [submit] accepts actions from any
  * thread. UI callers run inline via `Main.immediate`.
  */
-class RobotController private constructor() {
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+class RobotController internal constructor(private val scope: CoroutineScope) {
     private var boundSdk by mutableStateOf<SdkCommon?>(null)
     private val networkRobot get() = boundSdk as? NetworkRobotConnection
     private var connectionObserver: Job? = null
+    private val continuousDrive get() = boundSdk as? ContinuousDriveRobot
+    val supportsDrive get() = continuousDrive != null
+    val driveReady get() = movementAvailable && !stopping && driveSupported == true
+    val driveStatus get() = when {
+        !movementAvailable -> null
+        driveSupported == true -> null
+        driveSupported == null -> "Checking Drive support…"
+        else -> "Drive unavailable. Update and restart the Freenove server on the Pi."
+    }
+    private var driveSupported by mutableStateOf<Boolean?>(null)
+    private var driveCheck: Job? = null
+    val camera get() = boundSdk as? RobotCamera
+    private val lineFollower get() = boundSdk as? LineFollowingRobot
+    val supportsLineFollowing get() = lineFollower != null
+    var lineFollowing by mutableStateOf(false)
+        private set
+    private var lineFollowRequested = false
 
     var connectionState by mutableStateOf<RobotConnectionState?>(null)
         private set
@@ -58,7 +76,8 @@ class RobotController private constructor() {
         private set
     private val immediateActions = ArrayDeque<Action.MovementAction>()
     private var movementJob: Job? = null
-    private var stopping = false
+    private var stopping by mutableStateOf(false)
+    private var heldDirection by mutableStateOf<Motion?>(null)
 
     var movementMode by mutableStateOf(MovementMode.IMMEDIATE)
         private set
@@ -76,6 +95,7 @@ class RobotController private constructor() {
         scope.launch {
             if (boundSdk === service) return@launch
             connectionObserver?.cancel()
+            resetConnectionModes()
             cancelMovementWork()
             boundSdk = service
             val network = networkRobot
@@ -84,7 +104,12 @@ class RobotController private constructor() {
                 scope.launch {
                     robot.connectionState.collect { state ->
                         connectionState = state
-                        if (state != RobotConnectionState.Connected) cancelMovementWork()
+                        if (state != RobotConnectionState.Connected) {
+                            resetConnectionModes()
+                            cancelMovementWork()
+                        } else if (movementMode == MovementMode.DRIVE) {
+                            checkDriveSupport()
+                        }
                         if (state is RobotConnectionState.Error) addLog("[ROBOT] ${state.message}")
                     }
                 }
@@ -99,6 +124,7 @@ class RobotController private constructor() {
             connectionObserver = null
             if (networkRobot != null) connectionState = RobotConnectionState.Disconnected
             boundSdk = null
+            resetConnectionModes()
             cancelMovementWork()
             addLog("[SDK] Robot service disconnected")
         }
@@ -118,7 +144,24 @@ class RobotController private constructor() {
             val robot = networkRobot ?: return@launch
             robot.disconnect()
             connectionState = robot.connectionState.value
+            resetConnectionModes()
             cancelMovementWork()
+        }
+    }
+
+    private fun resetConnectionModes() {
+        driveCheck?.cancel()
+        driveSupported = null
+        lineFollowRequested = false
+        lineFollowing = false
+    }
+
+    fun requestLineFollowing(enabled: Boolean) {
+        scope.launch {
+            val follower = lineFollower ?: return@launch
+            if (!canSubmitMovement || movementMode == MovementMode.DRIVE) return@launch
+            if (enabled && (lineFollowing || stopping)) return@launch
+            stopMovement(startLine = follower.takeIf { enabled }, speak = false)
         }
     }
 
@@ -129,12 +172,64 @@ class RobotController private constructor() {
         if (!stopping) movementJob?.cancel()
     }
 
-    fun setMode(mode: MovementMode) {
+    fun setMode(mode: MovementMode, onSelected: (() -> Unit)? = null) {
         scope.launch {
-            if (movementExecuting || stopping) return@launch
+            if (lineFollowing) return@launch
+            if (mode == movementMode) {
+                onSelected?.invoke()
+                return@launch
+            }
+            if (mode == MovementMode.DRIVE) {
+                if (!supportsDrive || stopping) return@launch
+                if (canSubmitMovement) {
+                    stopMovement(speak = false)
+                    checkDriveSupport()
+                }
+            } else if (movementMode == MovementMode.DRIVE) {
+                driveCheck?.cancel()
+                stopMovement(speak = false)
+            } else if (movementExecuting || stopping) {
+                return@launch
+            }
             movementMode = mode
+            onSelected?.invoke()
             addLog("[MOVEMENT] Mode: ${mode.name.lowercase()}")
         }
+    }
+
+    private fun checkDriveSupport() {
+        val drive = continuousDrive ?: return
+        driveCheck?.cancel()
+        driveSupported = null
+        driveCheck = scope.launch {
+            movementJob?.join()
+            driveSupported = drive.checkDriveSupport()
+        }
+    }
+
+    // Touch calls these on the main thread. A second pointer cannot take over a held direction.
+    fun beginDrive(direction: Motion): Boolean {
+        val drive = continuousDrive ?: return false
+        if (movementMode != MovementMode.DRIVE || !canSubmitMovement || !driveReady ||
+            movementJob?.isCompleted == false
+        ) return false
+        heldDirection = direction
+        movementJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                drive.drive(direction)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                addLog("[ERROR] Drive failed: ${e.message}")
+            } finally {
+                heldDirection = null
+            }
+        }
+        return true
+    }
+
+    fun endDrive(direction: Motion) {
+        if (heldDirection == direction) movementJob?.cancel()
     }
 
     /** Submits voice, screen or gamepad actions on the controller's owning dispatcher. */
@@ -147,7 +242,7 @@ class RobotController private constructor() {
             stopMovement()
             return
         }
-        if (!canSubmitMovement || stopping) return
+        if (!canSubmitMovement || stopping || lineFollowing || movementMode == MovementMode.DRIVE) return
         when (action) {
             is Action.MovementAction -> {
                 val motions = if (networkRobot != null) {
@@ -197,6 +292,7 @@ class RobotController private constructor() {
                 while (canSubmitMovement) {
                     val action = when (mode) {
                         MovementMode.IMMEDIATE -> immediateActions.removeFirstOrNull()
+                        MovementMode.DRIVE -> null
                         MovementMode.QUEUE -> movementQueue.firstOrNull()?.also {
                             movementQueue.removeAt(0)
                         }
@@ -214,19 +310,34 @@ class RobotController private constructor() {
         }
     }
 
-    private fun stopMovement() {
-        if (stopping) return
+    private fun stopMovement(startLine: LineFollowingRobot? = null, speak: Boolean = true) {
+        if (stopping) {
+            if (startLine == null) lineFollowRequested = false
+            return
+        }
         val previous = movementJob
         cancelMovementWork()
         val stopEpoch = movementEpoch
         stopping = true
+        lineFollowRequested = startLine != null
         movementJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 previous?.join()
                 movementExecuting = true
                 if (stopEpoch == movementEpoch && canSubmitMovement) {
                     executeRobotAction(Action.Stop)
-                    onSpeak?.invoke("Stopping!")
+                    lineFollowing = false
+                    if (speak) onSpeak?.invoke("Stopping!")
+                    if (startLine != null && lineFollowRequested && stopEpoch == movementEpoch &&
+                        startLine.startLineFollowing() && stopEpoch == movementEpoch
+                    ) {
+                        if (lineFollowRequested) {
+                            lineFollowing = true
+                        } else {
+                            // Stop arrived while the unacknowledged line-mode request was writing.
+                            executeRobotAction(Action.Stop)
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -234,6 +345,7 @@ class RobotController private constructor() {
                 addLog("[ERROR] Stop failed: ${e.message}")
             } finally {
                 movementExecuting = false
+                lineFollowRequested = false
                 stopping = false
             }
         }
@@ -295,6 +407,8 @@ class RobotController private constructor() {
     companion object {
         const val ACTION_GAP_MS = 400L
 
-        val instance: RobotController by lazy { RobotController() }
+        val instance: RobotController by lazy {
+            RobotController(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+        }
     }
 }
